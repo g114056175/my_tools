@@ -158,6 +158,14 @@ function Set-ControlText([IntPtr]$Parent, [int]$Id, [string]$Value) {
 function Send-Command([IntPtr]$Window, [int]$Id) {
     [void][CaptureUiNative]::PostMessage($Window, 0x0111, [IntPtr]$Id, [IntPtr]::Zero)
 }
+function Cancel-SaveDialog([IntPtr]$Dialog, [IntPtr]$Toolbar) {
+    Send-Command $Dialog 2
+    for ($attempt=0;$attempt -lt 160;$attempt++) {
+        if (![CaptureUiNative]::IsWindowVisible($Dialog) -and [CaptureUiNative]::IsWindowEnabled($Toolbar)) { return }
+        Start-Sleep -Milliseconds 50
+    }
+    throw 'Save dialog did not release the toolbar'
+}
 function Wait-Control([IntPtr]$Parent, [int]$Id, [bool]$Visible = $true) {
     for ($attempt = 0; $attempt -lt 160; ++$attempt) {
         $control = [CaptureUiNative]::GetDlgItem($Parent, $Id)

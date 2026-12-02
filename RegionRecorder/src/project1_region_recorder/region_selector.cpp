@@ -31,6 +31,10 @@ RECT Normalize(POINT a, POINT b) {
     return {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
 }
 
+bool LargeEnough(RECT rect) {
+    return rect.right - rect.left >= 8 && rect.bottom - rect.top >= 8;
+}
+
 void RenderSelector(HWND window, const SelectorState* state) {
     RECT client{}; GetClientRect(window, &client);
     const int width=client.right, height=client.bottom;
@@ -46,7 +50,7 @@ void RenderSelector(HWND window, const SelectorState* state) {
     std::fill(pixels,pixels+static_cast<size_t>(width)*height,0x69000000u);
     if(state && state->dragging) {
         RECT selected=Normalize(state->start,state->current), clipped{};
-        IntersectRect(&clipped,&selected,&client);
+        if (LargeEnough(selected)) IntersectRect(&clipped,&selected,&client);
         for(int y=clipped.top;y<clipped.bottom;++y) {
             for(int x=clipped.left;x<clipped.right;++x) {
                 const bool edge=x-selected.left<3 || selected.right-1-x<3 ||
@@ -97,12 +101,12 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
             state->dragging = false;
             ReleaseCapture();
             RECT local = Normalize(state->start, state->current);
-            if (local.right - local.left >= 8 && local.bottom - local.top >= 8) {
+            if (LargeEnough(local)) {
                 state->result = {local.left + state->virtualX, local.top + state->virtualY,
                                  local.right + state->virtualX, local.bottom + state->virtualY};
                 state->accepted = true;
-                DestroyWindow(window);
-            } else RenderSelector(window, state);
+            }
+            DestroyWindow(window);
         }
         return 0;
     case WM_KEYDOWN:

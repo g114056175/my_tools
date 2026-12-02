@@ -1,4 +1,4 @@
-﻿param([string]$Executable = '')
+﻿param([string]$Executable = '', [switch]$ResultWorkflowOnly)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ui_native.ps1')
 Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing @'
@@ -45,10 +45,26 @@ $screenshots = Join-Path $root 'build\review'
 [void](New-Item -ItemType Directory -Force -Path $screenshots)
 $outputDirectory = Join-Path $env:TEMP ('region_ui_smoke_' + [Guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $outputDirectory)
-$testTemporaryPaths = @()
+$cacheDirectory = Join-Path $outputDirectory 'cache'
+[void](New-Item -ItemType Directory -Path $cacheDirectory)
+function Start-TestRecorder {
+    $oldTmp=$env:TMP; $oldTemp=$env:TEMP
+    try {
+        $env:TMP=$cacheDirectory; $env:TEMP=$cacheDirectory
+        Start-Process -FilePath $Executable -WindowStyle Hidden -PassThru
+    } finally {
+        $env:TMP=$oldTmp; $env:TEMP=$oldTemp
+    }
+}
 $previousSettings = $env:LIGHTCAPTURE_SETTINGS_PATH
 $env:LIGHTCAPTURE_SETTINGS_PATH = Join-Path $outputDirectory 'settings.ini'
-$app = Start-Process -FilePath $Executable -WindowStyle Hidden -PassThru
+$initialKey = 82
+if (![CaptureUiNative]::HotkeyAvailable(5,$initialKey)) {
+    $initialKey = 120 # Alt+Shift+F9 when the installed recorder owns Alt+Shift+R.
+    if (![CaptureUiNative]::HotkeyAvailable(5,$initialKey)) { throw 'Test selection hotkey in use' }
+    [IO.File]::WriteAllText($env:LIGHTCAPTURE_SETTINGS_PATH,"[Recorder]`r`nSelectKey=$(0x0500+$initialKey)`r`n",[Text.Encoding]::Unicode)
+}
+$app = Start-TestRecorder
 $env:LIGHTCAPTURE_SETTINGS_PATH = $previousSettings
 $main = [IntPtr]::Zero
 $toolbar = [IntPtr]::Zero
@@ -151,15 +167,14 @@ function Check-Marker([int[]]$Region) {
 }
 function Start-Clip([bool]$Gif) {
     Send-Command $main $(if ($Gif) {127} else {109})
-    $before = @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'LightCapture-*' -File | ForEach-Object FullName)
+    $before = @(Get-ChildItem -LiteralPath $cacheDirectory -Filter 'LightCapture-*' -File | ForEach-Object FullName)
     $destinationsBefore = @(Get-ChildItem -LiteralPath $outputDirectory -File | ForEach-Object FullName)
     [void][CaptureUiNative]::SendMessage([CaptureUiNative]::GetDlgItem($toolbar,115),0x00F5,[IntPtr]::Zero,[IntPtr]::Zero)
     [void](Wait-Control $toolbar 117)
     if (![CaptureUiNative]::IsWindowEnabled([CaptureUiNative]::GetDlgItem($toolbar,117))) { throw 'Recording stop button is disabled' }
-    $newPaths = @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'LightCapture-*' -File |
+    $newPaths = @(Get-ChildItem -LiteralPath $cacheDirectory -Filter 'LightCapture-*' -File |
         Where-Object { $_.FullName -notin $before } | ForEach-Object FullName)
     if ($newPaths.Count -ne 1) { throw 'Expected one staged recording' }
-    $script:testTemporaryPaths += $newPaths
     if ([CaptureUiNative]::IsWindowVisible($main)) { throw 'Main settings did not hide to tray' }
     if (@(Get-ChildItem -LiteralPath $outputDirectory -File | Where-Object { $_.FullName -notin $destinationsBefore }).Count) { throw 'Recording wrote into destination prematurely' }
     Start-Sleep -Milliseconds 1400
@@ -177,6 +192,74 @@ function Check-File([string]$Path,[bool]$Gif) {
             if ($delays.Count -lt 3 -or 4 -notin $delays -or 5 -notin $delays) { throw 'GIF 24 FPS rounding was not distributed across frames' }
         } finally { $image.Dispose() }
     } elseif ([Text.Encoding]::ASCII.GetString($bytes,4,4) -ne 'ftyp') { throw 'Invalid MP4 output' }
+}
+function Test-ResultWorkflow {
+    foreach ($action in @('close','escape','next','next-from-save','restart')) {
+        [RecorderClipboardTest]::SetSentinel()
+        Select-Region 300 200 160 120
+        $gif = $action -ne 'escape'
+        $staged=Start-Clip $gif
+        Send-Command $toolbar 117
+        $saveDialog=Wait-TestWindow '#32770' $app.Id
+        [void](Wait-Control $saveDialog 1)
+        if (!([CaptureUiNative]::GetWindowLong($saveDialog,-20) -band 8)) { throw 'Save dialog is not topmost' }
+        if ([CaptureUiNative]::IsWindowEnabled($toolbar)) { throw 'Save dialog did not disable its toolbar owner' }
+        if ($action -eq 'close') {
+            [CaptureUiNative]::Snapshot($saveDialog,(Join-Path $screenshots 'recorder-save.png'),$false)
+        }
+        if ($action -ne 'next-from-save') {
+            Cancel-SaveDialog $saveDialog $toolbar
+            [void](Wait-Control $toolbar 134)
+            if ($action -eq 'close') {
+                Start-Sleep -Milliseconds 300 # Let the native dialog finish its close animation.
+                Check-ToolbarPixels 'recorder-unsaved.png'
+            }
+        }
+        if ($action -eq 'restart') {
+            Send-Command $main 202
+            if (!$app.WaitForExit(3000)) { throw 'Recorder did not exit from result' }
+            if (![RecorderClipboardTest]::Contains($staged) -or !(Test-Path -LiteralPath $staged)) { throw 'Exit broke the copied file' }
+            $env:LIGHTCAPTURE_SETTINGS_PATH=Join-Path $outputDirectory 'settings.ini'
+            try { $script:app=Start-TestRecorder }
+            finally { $env:LIGHTCAPTURE_SETTINGS_PATH=$previousSettings }
+            $script:main=Wait-TestWindow 'LightRegionRecorderWindow' $app.Id $false
+            $script:toolbar=Wait-TestWindow 'LightCaptureRegionToolbar' $app.Id $false
+        }
+        elseif ($action -eq 'close') { Send-Command $toolbar 123 }
+        elseif ($action -eq 'escape') {
+            for ($i=0;$i -lt 80 -and [CaptureUiNative]::HotkeyAvailable(0,27);$i++) { Start-Sleep -Milliseconds 25 }
+            if ([CaptureUiNative]::HotkeyAvailable(0,27)) { throw 'Result Esc shortcut was not registered' }
+            [CaptureUiNative]::Hotkey(27,[byte[]]@())
+        }
+        else {
+            if ($action -eq 'next-from-save') {
+                [void][CaptureUiNative]::SetForegroundWindow($saveDialog)
+                Start-Sleep -Milliseconds 250
+                if ([CaptureUiNative]::HotkeyAvailable(5,$initialKey)) { throw 'Selection hotkey not registered during save' }
+            }
+            [CaptureUiNative]::Hotkey($initialKey,[byte[]]@(18,16))
+            $selector=Wait-TestWindow 'LightCaptureRegionSelector' $app.Id
+            $start=[CaptureUiNative]::Point(500,450)
+            $end=if ($action -eq 'next') {$start} else {[CaptureUiNative]::Point(506,452)}
+            [void][CaptureUiNative]::SendMessage($selector,0x0201,[IntPtr]1,$start)
+            [void][CaptureUiNative]::SendMessage($selector,0x0202,[IntPtr]::Zero,$end)
+            if ((Find-TestWindow 'LightCaptureRegionSelector' $app.Id) -ne [IntPtr]::Zero) { throw 'Tiny selection stayed open' }
+        }
+        [void](Wait-Control $toolbar 122 $false)
+        Check-NoFrame
+        if (![RecorderClipboardTest]::Contains($staged)) { throw "$action cleared the copied recording" }
+        $paste=Join-Path $outputDirectory ('pasted-'+[IO.Path]::GetFileName($staged))
+        [IO.File]::Copy([Windows.Forms.Clipboard]::GetFileDropList()[0],$paste)
+        if ($gif) {
+            $image=[Drawing.Image]::FromFile($paste)
+            try { Assert-Equal @($image.Width,$image.Height) @(160,120) 'Pasted GIF dimensions' }
+            finally { $image.Dispose() }
+        } else { Check-File $paste $false }
+        [RecorderClipboardTest]::SetSentinel()
+        for ($i=0;$i -lt 60 -and (Test-Path -LiteralPath $staged);$i++) { Start-Sleep -Milliseconds 50 }
+        if ((Test-Path -LiteralPath $staged) -or ![RecorderClipboardTest]::HasSentinel()) { throw "$action did not retire the clipboard file safely" }
+        Write-Output ("clipboard + "+$action+": PASS")
+    }
 }
 try {
     [RecorderClipboardTest]::Backup()
@@ -207,7 +290,7 @@ try {
     } finally {$a.Dispose();$b.Dispose()}
     $previousSettings=$env:LIGHTCAPTURE_SETTINGS_PATH
     $env:LIGHTCAPTURE_SETTINGS_PATH=Join-Path $outputDirectory 'settings.ini'
-    $duplicate=Start-Process -FilePath $Executable -WindowStyle Hidden -PassThru
+    $duplicate=Start-TestRecorder
     $env:LIGHTCAPTURE_SETTINGS_PATH=$previousSettings
     if (!$duplicate.WaitForExit(3000)) { Stop-Process -Id $duplicate.Id -Force; throw 'Duplicate recorder instance was allowed' }
     Check-NoFrame
@@ -222,6 +305,8 @@ try {
     Assert-Equal ([CaptureUiNative]::SendMessage([CaptureUiNative]::GetDlgItem($main,135),0x00F0,[IntPtr]::Zero,[IntPtr]::Zero).ToInt32()) 1 'Cursor capture defaults on'
     [CaptureUiNative]::Snapshot($main,(Join-Path $screenshots 'recorder-setup.png'),$false)
     Set-ControlText $main 111 $outputDirectory
+    Test-ResultWorkflow
+    if ($ResultWorkflowOnly) { return }
     $before = Get-Region
     Write-Output ('Initial shortcut available='+[CaptureUiNative]::HotkeyAvailable(5,82)+' status='+(Get-ControlText $main 118))
     foreach ($entry in @(@(114,54,309),@(131,360,309),@(135,230,108))) {
@@ -244,7 +329,7 @@ try {
     Start-Sleep -Milliseconds 100
     if ([CaptureUiNative]::IsWindowVisible($main)) { throw 'Explicit collapse did not hide the settings window' }
     Write-Output ('After hide shortcut available='+[CaptureUiNative]::HotkeyAvailable(5,82)+' status='+(Get-ControlText $main 118))
-    [CaptureUiNative]::Hotkey(82,[byte[]]@(18,16))
+    [CaptureUiNative]::Hotkey($initialKey,[byte[]]@(18,16))
     $selector = Wait-TestWindow 'LightCaptureRegionSelector' $app.Id
     [void][CaptureUiNative]::PostMessage($selector,0x0100,[IntPtr]27,[IntPtr]::Zero)
     Start-Sleep -Milliseconds 200
@@ -259,7 +344,7 @@ try {
     [void][CaptureUiNative]::SendMessage($selectKey,0x0201,[IntPtr]1,[CaptureUiNative]::Point(20,18))
     [void][CaptureUiNative]::SendMessage($selectKey,0x0202,[IntPtr]::Zero,[CaptureUiNative]::Point(20,18))
     Assert-Equal ([CaptureUiNative]::FocusedWindow($main)) $selectKey 'Hotkey edit did not receive focus'
-    if (![CaptureUiNative]::HotkeyAvailable(5,82)) { throw 'Global shortcuts remained registered during editing' }
+    if (![CaptureUiNative]::HotkeyAvailable(5,$initialKey)) { throw 'Global shortcuts remained registered during editing' }
     [void][CaptureUiNative]::PostMessage($main,0x0312,[IntPtr]1,[IntPtr]::Zero)
     [void][CaptureUiNative]::SendMessage($selectKey,0x0401,[IntPtr]::Zero,[IntPtr]::Zero)
     Start-Sleep -Milliseconds 700
@@ -321,6 +406,19 @@ try {
     Assert-Equal (Get-Region) $before 'Ready cancel offset the previous coordinates'
     Select-Region 300 200 160 120
     $staged = Start-Clip $true
+    # Identical GIF frames are merged. Put a changing target in the ROI so the
+    # existing 24 FPS timing assertion also works on a completely idle desktop.
+    $target=[Windows.Forms.Form]::new()
+    try {
+        $target.FormBorderStyle='None'; $target.StartPosition='Manual'
+        $target.Bounds=[Drawing.Rectangle]::new(320,220,80,60)
+        $target.ShowInTaskbar=$false; $target.TopMost=$true; $target.Show()
+        for ($i=0;$i -lt 32;$i++) {
+            $target.BackColor=[Drawing.Color]::FromArgb(7*$i,100,200)
+            $target.Refresh()
+            Start-Sleep -Milliseconds 30
+        }
+    } finally { $target.Dispose() }
     Check-Marker @(300,200,160,120)
     Check-ShortcutBlocked
     Assert-Equal ((Get-TestRect $toolbar)[2..3]) @(252,42) 'Compact recording toolbar'
@@ -331,6 +429,8 @@ try {
     Start-Sleep -Milliseconds 100
     [void](Wait-Control $toolbar 117)
     Check-ToolbarPixels 'recorder-recording.png'
+    # The discard prompt pauses recording. Resume before checking the timer.
+    if ((Get-ControlText $toolbar 116) -eq '繼續') { Send-Command $toolbar 116 }
     Send-Command $main 201
     [void](Wait-Control $main 133)
     $field=Get-TestRect ([CaptureUiNative]::GetDlgItem($main,107))
@@ -373,11 +473,10 @@ try {
         Start-Sleep -Milliseconds 50
     }
     Assert-Equal $suggestedText.ToString() 'capture_1.gif' 'Manual save did not suggest numbered name'
-    Send-Command $saveDialog 2
+    Cancel-SaveDialog $saveDialog $toolbar
     [void](Wait-Control $toolbar 122)
     if (!(Test-Path -LiteralPath $staged)) { throw 'Cancel save lost temporary output' }
     if (![RecorderClipboardTest]::Contains($staged)) { throw 'Unstored recording should be copied from its temporary file by default' }
-    Check-ShortcutBlocked
     Check-ToolbarPixels 'recorder-unsaved.png'
     Send-Command $toolbar 122
     $saveDialog = Wait-TestWindow '#32770' $app.Id
@@ -395,17 +494,6 @@ try {
     if (![RecorderClipboardTest]::Contains((Join-Path $outputDirectory 'capture_1.gif'))) {
         throw "Save clipboard mismatch: actual=$([Windows.Forms.Clipboard]::GetFileDropList() -join ',') expected=$(Join-Path $outputDirectory 'capture_1.gif') status=$(Get-ControlText $main 118)"
     }
-    # Closing the unsaved result clears its temporary file and its own clipboard reference.
-    Select-Region 300 200 160 120
-    $staged=Start-Clip $false
-    Send-Command $toolbar 117
-    $saveDialog=Wait-TestWindow '#32770' $app.Id
-    Send-Command $saveDialog 2
-    [void](Wait-Control $toolbar 134)
-    if (![RecorderClipboardTest]::Contains($staged)) { throw 'Temporary MP4 was not copied before saving' }
-    [void][CaptureUiNative]::PostMessage($toolbar,0x0010,[IntPtr]::Zero,[IntPtr]::Zero)
-    [void](Wait-Control $toolbar 122 $false)
-    if ((Test-Path -LiteralPath $staged) -or [RecorderClipboardTest]::Contains($staged)) { throw 'Closing unsaved result left its file or clipboard reference' }
     # Manual copy works with automatic copy disabled; closing preserves newer clipboard contents.
     [void][CaptureUiNative]::SendMessage([CaptureUiNative]::GetDlgItem($main,131),0x00F1,[IntPtr]::Zero,[IntPtr]::Zero)
     Send-Command $main 131
@@ -413,7 +501,7 @@ try {
     $staged=Start-Clip $false
     Send-Command $toolbar 117
     $saveDialog=Wait-TestWindow '#32770' $app.Id
-    Send-Command $saveDialog 2
+    Cancel-SaveDialog $saveDialog $toolbar
     [void](Wait-Control $toolbar 134)
     Send-Command $toolbar 134
     for ($attempt=0;$attempt -lt 40 -and ![RecorderClipboardTest]::Contains($staged);++$attempt) { Start-Sleep -Milliseconds 25 }
@@ -446,10 +534,8 @@ try {
     [void][CaptureUiNative]::SendMessage([CaptureUiNative]::GetDlgItem($main,131),0x00F1,[IntPtr]1,[IntPtr]::Zero)
     Send-Command $main 131
     Select-Region 300 200 160 120
-    $oldPaths = @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'LightCapture-*' -File | ForEach-Object FullName)
     Send-Command $toolbar 115
     [void](Wait-Control $toolbar 117)
-    $testTemporaryPaths += @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'LightCapture-*' -File | Where-Object { $_.FullName -notin $oldPaths } | ForEach-Object FullName)
     Start-Sleep -Milliseconds 1100
     Send-Command $toolbar 121
     [void](Wait-TestWindow 'LightCaptureRegionSelector' $app.Id)
@@ -464,11 +550,10 @@ try {
     # Failed auto-save must retain the recording and permit discard.
     Set-ControlText $main 111 (Join-Path $outputDirectory 'missing\folder')
     Select-Region 300 200 160 120
-    $oldPaths = @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'LightCapture-*' -File | ForEach-Object FullName)
+    $oldPaths = @(Get-ChildItem -LiteralPath $cacheDirectory -Filter 'LightCapture-*' -File | ForEach-Object FullName)
     Send-Command $toolbar 115
     [void](Wait-Control $toolbar 117)
-    $staged = @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'LightCapture-*' -File | Where-Object { $_.FullName -notin $oldPaths } | ForEach-Object FullName)[0]
-    $testTemporaryPaths += $staged
+    $staged = @(Get-ChildItem -LiteralPath $cacheDirectory -Filter 'LightCapture-*' -File | Where-Object { $_.FullName -notin $oldPaths } | ForEach-Object FullName)[0]
     Start-Sleep -Milliseconds 1100
     Send-Command $toolbar 117
     [void](Wait-Control $toolbar 122)
@@ -493,7 +578,7 @@ try {
     if (!$app.WaitForExit(3000)) { throw 'Tray Exit did not terminate idle app' }
     $previousSettings=$env:LIGHTCAPTURE_SETTINGS_PATH
     $env:LIGHTCAPTURE_SETTINGS_PATH=Join-Path $outputDirectory 'settings.ini'
-    $app=Start-Process -FilePath $Executable -WindowStyle Hidden -PassThru
+    $app=Start-TestRecorder
     $env:LIGHTCAPTURE_SETTINGS_PATH=$previousSettings
     $main=Wait-TestWindow 'LightRegionRecorderWindow' $app.Id $false
     if(!$app.WaitForInputIdle(5000)){throw 'Restarted recorder did not finish UI initialization'}
@@ -515,15 +600,15 @@ catch {
     Write-Output $_.ScriptStackTrace
     if($main -ne [IntPtr]::Zero -and !$app.HasExited) {
         Write-Output ('Failure status='+(Get-ControlText $main 118)+' focus='+[CaptureUiNative]::FocusedWindow($main))
+        Write-Output ('Dialog='+(Find-TestWindow '#32770' $app.Id)+' toolbar visible='+[CaptureUiNative]::IsWindowVisible($toolbar)+' enabled='+[CaptureUiNative]::IsWindowEnabled($toolbar))
         Write-Output ('AltShiftR available='+[CaptureUiNative]::HotkeyAvailable(5,82)+' CtrlAltF5 available='+[CaptureUiNative]::HotkeyAvailable(3,116))
     }
     throw
 }
 finally {
     [RecorderClipboardTest]::Restore()
-    if ($main -ne [IntPtr]::Zero -and !$app.HasExited) { Send-Command $main 202; if (!$app.WaitForExit(3000)) { Stop-Process -Id $app.Id -Force } }
+    if ($main -ne [IntPtr]::Zero -and !$app.HasExited) { Send-Command $main 202; if (!$app.WaitForExit(3000)) { Stop-Process -Id $app.Id -Force; $app.WaitForExit() } }
     elseif (!$app.HasExited) { Stop-Process -Id $app.Id -Force }
-    foreach ($path in $testTemporaryPaths) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force } }
     $resolved = (Resolve-Path -LiteralPath $outputDirectory).Path
     if (!(Split-Path -Leaf $resolved).StartsWith('region_ui_smoke_') -or (Split-Path -Parent $resolved) -ne (Resolve-Path -LiteralPath $env:TEMP).Path) { throw 'Unexpected cleanup target' }
     Remove-Item -LiteralPath $resolved -Recurse -Force

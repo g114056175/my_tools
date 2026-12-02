@@ -1,6 +1,6 @@
 # RegionRecorder
 
-**[下載 RegionRecorder.exe](https://github.com/g114056175/my_tools/releases/download/region_recorder-v1.0.0/RegionRecorder.exe?sha=32b381b2bedd)**
+**[下載 RegionRecorder.exe](https://github.com/g114056175/my_tools/releases/download/region_recorder-v1.0.0/RegionRecorder.exe?sha=e05162ed3373)**
 
 輕量的範圍錄製工具，適合記錄桌面操作、製作教學片段與 GIF 動圖，支援跨螢幕、滑鼠游標及暫停錄製。
 
@@ -13,9 +13,10 @@
 ## 使用說明
 
 1. 設定 GIF／Video、FPS、保存位置與自動保存選項。
-2. 按「滑鼠框選」或 `Alt + Shift + R` 選取範圍，再按 **● 錄製**。
+2. 按「滑鼠框選」或 `Alt + Shift + R` 選取範圍，再按 **● 錄製**。單點或拖出寬、高任一不足 8 像素的範圍會取消框選。
 3. 錄製中可停止、暫停／繼續或重新框選；紅色 **×** 會先暫停，再詢問是否捨棄。
-4. 結束後保存，或取消保存後複製暫存錄影；關閉結果會清除未保存的檔案。
+4. 停止後，預設會複製錄影並開啟置頂的保存視窗。取消保存後，可按 **×** 或 `Esc` 關閉結果，已複製的 GIF／MP4 仍可貼上。
+5. 在保存視窗或結果工具列再次按框選熱鍵，可直接框選下一段。剪貼簿換成其他內容後，錄影器會在執行中或下次啟動時清理舊暫存檔。
 
 預設 GIF 24 FPS、Video 60 FPS；保存位置為目前帳號的下載資料夾。選區框線與工具列不會出現在成品中。
 

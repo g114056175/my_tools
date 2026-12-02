@@ -34,7 +34,7 @@ Windows 桌面工具與 Chrome 擴充功能。
 <tr>
 <td nowrap align="left" valign="middle"><a href="RegionRecorder/">RegionRecorder</a></td>
 <td align="left" valign="middle">類似螢幕截圖，可選取範圍錄製 MP4/GIF</td>
-<td nowrap align="left" valign="middle"><a href="https://github.com/g114056175/my_tools/releases/download/region_recorder-v1.0.0/RegionRecorder.exe?sha=32b381b2bedd">EXE</a></td>
+<td nowrap align="left" valign="middle"><a href="https://github.com/g114056175/my_tools/releases/download/region_recorder-v1.0.0/RegionRecorder.exe?sha=e05162ed3373">EXE</a></td>
 <td nowrap align="left" valign="middle">2026-10-05</td>
 </tr>
 <tr>

@@ -15,6 +15,7 @@
 
 #include "common/native_theme.h"
 #include "project1_region_recorder/recorder_app.h"
+#include "project1_region_recorder/recording_cache.h"
 #include "project1_region_recorder/region_selector.h"
 #include "project1_region_recorder/save_dialog.h"
 // clang-format on
@@ -67,11 +68,18 @@ constexpr DWORD kMainStyle =
     WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 UINT g_taskbarCreated{};
 bool g_suppressSettings = false;
+RecordingCache g_cache;
+IFileSaveDialog* g_saveDialog = nullptr; // Borrowed only during Show().
+bool g_selectAfterSave = false;
+bool CanSelect() { return g_app.view == View::Idle || g_app.view == View::Result; }
+bool CanDismissWithEscape() {
+    return !g_app.dialogActive && (g_app.view == View::Ready || g_app.view == View::Result);
+}
 bool EditingHotkey() {
     const HWND focus = GetFocus();
     return focus && focus == g_app.selectHotkey;
 }
-void ReadyEscape(bool enable);
+void RegisterEscape(bool enable);
 void CommitSettings();
 LRESULT CALLBACK HotkeyEditProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR,
                                 DWORD_PTR) {
@@ -80,7 +88,7 @@ LRESULT CALLBACK HotkeyEditProc(HWND window, UINT message, WPARAM wParam, LPARAM
         KillTimer(g_app.window, kSettingsTimer);
         UnregisterHotKey(g_app.window, kSelectHotkey);
         g_app.selectRegistered = false;
-        ReadyEscape(false);
+        RegisterEscape(false);
     } else if (message == WM_KILLFOCUS) {
         PostMessageW(g_app.window, kFinishHotkeyEdit, 0, 0);
     } else if (message == WM_NCDESTROY) {
@@ -372,7 +380,7 @@ bool ValidKey(WORD key) {
            (HIBYTE(key) & (HOTKEYF_CONTROL | HOTKEYF_ALT));
 }
 void RefreshSelectKey() {
-    const bool enable = g_app.view == View::Idle && !g_app.selectionActive &&
+    const bool enable = CanSelect() && !g_app.selectionActive &&
                         !g_app.hotkeysSuspended && !EditingHotkey();
     if (!enable && g_app.selectRegistered) {
         UnregisterHotKey(g_app.window, kSelectHotkey);
@@ -474,8 +482,13 @@ void UpdateTray() {
 }
 void ShowSettings() {
     if (g_app.dialogActive) {
-        HWND dialog = GetLastActivePopup(g_app.window);
-        if (dialog != g_app.window && IsWindowVisible(dialog)) SetForegroundWindow(dialog);
+        for (HWND owner : {g_app.toolbar, g_app.window}) {
+            HWND dialog = GetLastActivePopup(owner);
+            if (dialog != owner && IsWindowVisible(dialog)) {
+                SetForegroundWindow(GetLastActivePopup(dialog));
+                break;
+            }
+        }
         return;
     }
     ShowWindow(g_app.window, SW_RESTORE);
@@ -543,11 +556,12 @@ void PositionToolbar() {
     SetWindowPos(g_app.toolbar, HWND_TOPMOST, position.x, position.y, width, height,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
-void ReadyEscape(bool enable) {
+void RegisterEscape(bool enable) {
+    enable = enable && !g_app.hotkeysSuspended;
+    if (g_app.escapeRegistered == enable) return;
     if (g_app.escapeRegistered) UnregisterHotKey(g_app.window, kEscapeHotkey);
     g_app.escapeRegistered =
-        enable && !g_app.hotkeysSuspended &&
-        RegisterHotKey(g_app.window, kEscapeHotkey, MOD_NOREPEAT, VK_ESCAPE) != FALSE;
+        enable && RegisterHotKey(g_app.window, kEscapeHotkey, MOD_NOREPEAT, VK_ESCAPE) != FALSE;
 }
 void UpdateToolbar() {
     RefreshSelectKey();
@@ -576,8 +590,7 @@ void UpdateToolbar() {
     closeTip.lpszText = const_cast<wchar_t*>(closeCaption);
     SendMessageW(g_app.tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&closeTip));
     MoveWindow(g_app.closeButton, D(recording ? 216 : 152), D(6), D(30), D(30), TRUE);
-    EnableWindow(GetDlgItem(g_app.window, ID_SELECT), g_app.view == View::Idle);
-    ReadyEscape(ready);
+    RegisterEscape(CanDismissWithEscape());
     if (g_app.view != View::Idle) {
         PositionToolbar();
         InvalidateRect(g_app.toolbar, nullptr, FALSE);
@@ -585,7 +598,7 @@ void UpdateToolbar() {
         ShowWindow(g_app.toolbar, SW_HIDE);
     for (HWND control : g_app.setupControls)
         EnableWindow(control, (!recording || control == g_app.hideButton) &&
-                                  (GetDlgCtrlID(control) != ID_SELECT || g_app.view == View::Idle));
+                                  (GetDlgCtrlID(control) != ID_SELECT || CanSelect()));
     UpdateTray();
 }
 void CloseReady() {
@@ -596,11 +609,22 @@ void CloseReady() {
     UpdateToolbar();
 }
 void FinishCapture(DoneReason reason, const std::wstring& detail);
+void DiscardOutput();
 void SelectRegion(bool resize = false) {
+    if (!resize && g_saveDialog) {
+        ComPtr<IOleWindow> native;
+        HWND picker{};
+        if (SUCCEEDED(g_saveDialog->QueryInterface(IID_PPV_ARGS(&native))) &&
+            SUCCEEDED(native->GetWindow(&picker)) && picker) {
+            g_selectAfterSave = PostMessageW(picker, WM_COMMAND, IDCANCEL, 0) != FALSE;
+        }
+        return;
+    }
     if (EditingHotkey() || g_app.hotkeysSuspended || g_app.dialogActive || g_app.stopRequested ||
         g_app.selectionActive ||
-        (resize ? g_app.view != View::Recording : g_app.view != View::Idle))
+        (resize ? g_app.view != View::Recording : !CanSelect()))
         return;
+    if (g_app.view == View::Result) DiscardOutput();
     CommitSettings();
     const bool recording = g_app.view == View::Recording;
     if (recording) {
@@ -612,7 +636,7 @@ void SelectRegion(bool resize = false) {
     HideSettings();
     ShowWindow(g_app.toolbar, SW_HIDE);
     lc::HideRegionMarker();
-    ReadyEscape(false);
+    RegisterEscape(false);
     UpdateTray();
     RECT selected{};
     bool accepted = false;
@@ -660,20 +684,6 @@ std::wstring CleanBaseName(std::wstring name) {
     return name.empty() ? L"capture" : name;
 }
 RecordingNames g_recordingNames;
-bool CreateTemporaryOutput() {
-    wchar_t directory[MAX_PATH]{}, name[64]{};
-    GUID guid{};
-    if (!GetTempPathW(ARRAYSIZE(directory), directory) || FAILED(CoCreateGuid(&guid))) return false;
-    StringFromGUID2(guid, name, ARRAYSIZE(name));
-    const auto path =
-        std::wstring(directory) + L"LightCapture-" + name + (g_app.outputGif ? L".gif" : L".mp4");
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(file);
-    g_app.temporaryPath = path;
-    return true;
-}
 void StartRecording() {
     if (g_app.view != View::Ready || g_app.worker.joinable()) return;
     POINT position{};
@@ -688,7 +698,8 @@ void StartRecording() {
     g_app.completionNotice.clear();
     g_app.fps = std::clamp(
         ReadInt(g_app.outputGif ? g_app.gifFps : g_app.videoFps, g_app.outputGif ? 24 : 60), 1, 60);
-    if (!CreateTemporaryOutput()) {
+    g_app.temporaryPath = g_cache.Create(g_app.outputGif);
+    if (g_app.temporaryPath.empty()) {
         Status(L"無法建立錄影暫存檔。");
         ShowSettings();
         return;
@@ -722,7 +733,7 @@ void TogglePause() {
     g_app.paused = !g_app.paused.load();
     UpdateToolbar();
 }
-bool CopyFileToClipboard(const std::wstring& path) {
+bool CopyFileToClipboard(const std::wstring& path, bool replaceTemporary = false) {
     const SIZE_T bytes = sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t);
     HGLOBAL files = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes),
             effect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
@@ -756,29 +767,21 @@ bool CopyFileToClipboard(const std::wstring& path) {
         GlobalFree(effect);
         return false;
     }
+    if (replaceTemporary && (GetClipboardOwner() != g_app.window ||
+                             GetClipboardSequenceNumber() != g_app.clipboardSequence)) {
+        CloseClipboard();
+        GlobalFree(files);
+        GlobalFree(effect);
+        return true; // The user has copied something else since stopping.
+    }
     const bool okay = EmptyClipboard() && SetClipboardData(CF_HDROP, files) != nullptr;
     if (!okay) GlobalFree(files);
     if (!okay || !SetClipboardData(format, effect)) GlobalFree(effect);
-    CloseClipboard();
     if (okay) {
         g_app.clipboardPath = path;
         g_app.clipboardSequence = GetClipboardSequenceNumber();
     }
-    return okay;
-}
-bool OwnsClipboardPath(const std::wstring& path) {
-    return g_app.clipboardPath == path && g_app.clipboardSequence == GetClipboardSequenceNumber() &&
-           GetClipboardOwner() == g_app.window;
-}
-bool ReleaseTemporaryClipboard() {
-    if (!OwnsClipboardPath(g_app.temporaryPath)) return true;
-    if (!OpenClipboard(g_app.window)) return false;
-    const bool okay = !OwnsClipboardPath(g_app.temporaryPath) || EmptyClipboard() != FALSE;
     CloseClipboard();
-    if (okay) {
-        g_app.clipboardPath.clear();
-        g_app.clipboardSequence = 0;
-    }
     return okay;
 }
 void CopyTemporaryOutput() {
@@ -830,10 +833,17 @@ bool SaveOutput(bool automatic) {
         bool advised = false;
         if (SUCCEEDED(hr)) { hr = dialog->Advise(events.Get(), &cookie); advised = SUCCEEDED(hr); }
         g_app.dialogActive = true;
-        ShowWindow(g_app.toolbar, SW_HIDE);
-        if (SUCCEEDED(hr)) hr = dialog->Show(g_app.window);
+        RegisterEscape(false);
+        if (SUCCEEDED(hr)) {
+            g_saveDialog = dialog.Get();
+            hr = dialog->Show(g_app.toolbar);
+            g_saveDialog = nullptr;
+        }
         if (advised) dialog->Unadvise(cookie);
         g_app.dialogActive = false;
+        // Start the next selection only after the shell's modal loop has unwound.
+        if (std::exchange(g_selectAfterSave, false))
+            PostMessageW(g_app.window, WM_COMMAND, ID_SELECT, 0);
         ComPtr<IShellItem> result;
         PWSTR chosenPath = nullptr;
         if (SUCCEEDED(hr)) hr = dialog->GetResult(&result);
@@ -849,26 +859,23 @@ bool SaveOutput(bool automatic) {
         suggestedName = events->suggestedResult;
         directory = RecordingNames::Directory(path);
     }
-    const bool wasShared = OwnsClipboardPath(g_app.temporaryPath);
-    if (!ReleaseTemporaryClipboard()) {
-        Status(L"剪貼簿目前忙碌，錄影仍在暫存處；請稍後重試保存。");
-        g_app.exitRequested = false;
-        UpdateToolbar();
-        return false;
-    }
-    bool moved = false;
+    const bool wasShared = g_app.clipboardPath == g_app.temporaryPath;
+    bool saved = false;
     for (int attempt = 0; attempt < 8; ++attempt) {
-        if (MoveFileExW(g_app.temporaryPath.c_str(), path.c_str(),
-                        MOVEFILE_COPY_ALLOWED | (suggestedName ? 0 : MOVEFILE_REPLACE_EXISTING))) {
-            moved = true;
-            break;
-        }
+        // Keep a published path readable throughout a save, including on failure.
+        // A hard link avoids duplicating large recordings on the same volume.
+        if (wasShared)
+            saved = CreateHardLinkW(path.c_str(), g_app.temporaryPath.c_str(), nullptr) ||
+                    CopyFileW(g_app.temporaryPath.c_str(), path.c_str(), suggestedName);
+        else
+            saved = MoveFileExW(g_app.temporaryPath.c_str(), path.c_str(),
+                                MOVEFILE_COPY_ALLOWED | (suggestedName ? 0 : MOVEFILE_REPLACE_EXISTING));
+        if (saved) break;
         const DWORD error = GetLastError();
         if (!suggestedName || (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) ||
             !g_recordingNames.Suggest(directory, base, extension, path, namingError)) break;
     }
-    if (!moved) {
-        if (wasShared) CopyTemporaryOutput();
+    if (!saved) {
         Status(L"保存失敗；錄影仍在暫存處，可重試或另選位置。");
         g_app.exitRequested = false;
         UpdateToolbar();
@@ -881,7 +888,8 @@ bool SaveOutput(bool automatic) {
         SaveSettings();
     }
     g_app.lastSavedPath = path;
-    const bool copied = !(g_app.copyToClipboard || wasShared) || CopyFileToClipboard(path);
+    const bool copied = !(g_app.copyToClipboard || wasShared) || CopyFileToClipboard(path, wasShared);
+    if (wasShared) g_cache.Retire(g_app.temporaryPath);
     Status(copied ? (g_app.completionNotice.empty() ? L"" : g_app.completionNotice + L"；") +
                         L"已保存：" + path
                   : L"錄影已保存，但剪貼簿忙碌；可從保存位置複製檔案。");
@@ -891,16 +899,8 @@ bool SaveOutput(bool automatic) {
 }
 void DiscardOutput() {
     if (g_app.view != View::Result || g_app.dialogActive) return;
-    if (!ReleaseTemporaryClipboard()) {
-        SetWindowTextW(g_app.resultInfo, L"剪貼簿忙碌，請重試");
-        return;
-    }
-    if (!DeleteFileW(g_app.temporaryPath.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
-        Status(L"暫存檔目前無法刪除，請稍後重試。");
-        ShowSettings();
-        return;
-    }
-    Status(L"已捨棄錄影。");
+    g_cache.Retire(g_app.temporaryPath);
+    Status(L"已關閉錄影結果。");
     Completed();
 }
 void FinishCapture(DoneReason reason, const std::wstring& detail) {
@@ -949,10 +949,11 @@ void FinishCapture(DoneReason reason, const std::wstring& detail) {
         // Keep the finalized recording in the result state until the user acknowledges the limit.
         // The visible toolbar owns the dialog even when the settings window is hidden in the tray.
         g_app.dialogActive = true;
+        RegisterEscape(false);
         const int answer = MessageBoxW(g_app.toolbar, message.c_str(), L"錄製已自動停止",
                                       MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
         g_app.dialogActive = false;
-        if (answer != IDOK) return;
+        if (answer != IDOK) { UpdateToolbar(); return; }
     }
     if (g_app.copyToClipboard) CopyTemporaryOutput();
     SaveOutput(g_app.autoSave);
@@ -975,6 +976,7 @@ void BrowseDirectory() {
         initial->Release();
     }
     g_app.dialogActive = true;
+    RegisterEscape(false);
     if (SUCCEEDED(dialog->Show(g_app.window))) {
         IShellItem* item{};
         if (SUCCEEDED(dialog->GetResult(&item))) {
@@ -988,6 +990,7 @@ void BrowseDirectory() {
     }
     dialog->Release();
     g_app.dialogActive = false;
+    RegisterEscape(CanDismissWithEscape());
     SaveSettings();
 }
 void ExitApp() {
@@ -1023,7 +1026,7 @@ void ExitApp() {
 void TrayMenu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_SHOW_SETTINGS, L"開啟設定");
-    AppendMenuW(menu, MF_STRING | (g_app.view != View::Idle ? MF_GRAYED : 0), ID_SELECT,
+    AppendMenuW(menu, MF_STRING | (CanSelect() ? 0 : MF_GRAYED), ID_SELECT,
                 L"滑鼠框選");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_EXIT, L"結束程式");
@@ -1059,6 +1062,10 @@ void CloseCapture() {
     }
 }
 void Command(int id) {
+    if (g_app.dialogActive && id != ID_SELECT && id != ID_SHOW_SETTINGS) {
+        ShowSettings();
+        return;
+    }
     switch (id) {
         case ID_SELECT:
             SelectRegion();
@@ -1133,7 +1140,7 @@ LRESULT CALLBACK ToolbarProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                          FALSE);
             g_app.saveButton = Button(window, L"選擇保存位置", 6, 6, 30, 30, ID_SAVE);
             g_app.copyButton = Button(window, L"複製錄影（無須保存）", 40, 6, 30, 30, ID_COPY);
-            g_app.discardButton = Button(window, L"關閉並清除暫存錄影", 234, 6, 30, 30, ID_DISCARD);
+            g_app.discardButton = Button(window, L"關閉結果（Esc）", 234, 6, 30, 30, ID_DISCARD);
             g_app.resultInfo = Control(window, L"STATIC", L"尚未保存", SS_CENTER | SS_CENTERIMAGE,
                                        76, 6, 152, 30, 124);
             return 0;
@@ -1159,7 +1166,7 @@ LRESULT CALLBACK ToolbarProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             CloseCapture();
             return 0;
         case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE && g_app.view == View::Ready) CloseReady();
+            if (wParam == VK_ESCAPE && CanDismissWithEscape()) CloseCapture();
             return 0;
         case WM_DPICHANGED:
             return 0;  // ROI and toolbar placement use physical desktop pixels.
@@ -1225,6 +1232,7 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
                                             nullptr, g_app.instance, nullptr);
             SendMessageW(g_app.tooltip, TTM_SETMAXTIPWIDTH, 0, D(280));
             CreateControls();
+            g_cache.Open(g_app.settingsPath);
             // Keep the floating controls visible when the settings window is minimized.
             // An owned popup would be hidden automatically along with its owner.
             CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"LightCaptureRegionToolbar",
@@ -1252,15 +1260,15 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         case WM_HOTKEY:
             if (EditingHotkey() || g_app.hotkeysSuspended) return 0;
-            if (wParam == kSelectHotkey && g_app.view == View::Idle && !g_app.selectionActive)
+            if (wParam == kSelectHotkey)
                 SelectRegion();
-            else if (wParam == kEscapeHotkey)
-                CloseReady();
+            else if (wParam == kEscapeHotkey && CanDismissWithEscape())
+                CloseCapture();
             return 0;
         case kFinishHotkeyEdit:
             if (!EditingHotkey()) {
                 CommitSettings();
-                ReadyEscape(g_app.view == View::Ready);
+                RegisterEscape(CanDismissWithEscape());
             }
             return 0;
         case WM_CAPTURE_DONE: {
@@ -1275,6 +1283,7 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_TIMER:
+            if (wParam == kUiTimer) g_cache.Collect();
             if (wParam == kSettingsTimer)
                 CommitSettings();
             else if (wParam == kUiTimer && g_app.running && !g_app.stopRequested) {
@@ -1343,15 +1352,11 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
             g_app.paused = false;
             if (g_app.worker.joinable()) g_app.worker.join();
             g_app.running = false;
-            ReleaseTemporaryClipboard();
-            if (!g_app.temporaryPath.empty()) {
-                DeleteFileW(g_app.temporaryPath.c_str());
-                g_app.temporaryPath.clear();
-            }
+            g_cache.Retire(std::exchange(g_app.temporaryPath, {}));
             KillTimer(window, kUiTimer);
             KillTimer(window, kSettingsTimer);
             UnregisterHotKey(window, kSelectHotkey);
-            ReadyEscape(false);
+            RegisterEscape(false);
             NOTIFYICONDATAW data{};
             data.cbSize = sizeof(data);
             data.hWnd = window;
@@ -1437,7 +1442,7 @@ int RunRecorder(HINSTANCE instance) {
             CommitSettings();
         }
         if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && !EditingHotkey()) {
-            if (g_app.view == View::Ready) CloseReady();
+            if (CanDismissWithEscape()) CloseCapture();
             continue;
         }
         HWND dialog = IsWindowVisible(g_app.toolbar) && (message.hwnd == g_app.toolbar ||

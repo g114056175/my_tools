@@ -21,13 +21,18 @@ function Window-Text([IntPtr]$window){
     [void][CaptureUiNative]::SendBuffer($window,0x000D,[IntPtr]$text.Capacity,$text)
     return $text.ToString()
 }
-function Wait-SaveDialog([int]$ProcessId){
+function Wait-SaveDialog([int]$ProcessId,[string]$Name){
     for($i=0;$i -lt 120;$i++){
         $dialog=Find-TestWindow '#32770' $ProcessId
-        if($dialog -ne [IntPtr]::Zero -and [CaptureUiNative]::FindChild($dialog,1001,'Edit') -ne [IntPtr]::Zero){return $dialog}
+        if($dialog -ne [IntPtr]::Zero) {
+            $edit=[CaptureUiNative]::FindChild($dialog,1001,'Edit')
+            if ($edit -ne [IntPtr]::Zero -and (Window-Text $edit) -eq $Name -and
+                [CaptureUiNative]::IsWindowVisible($dialog) -and
+                [CaptureUiNative]::IsWindowEnabled([CaptureUiNative]::GetDlgItem($dialog,1))) { return $dialog }
+        }
         Start-Sleep -Milliseconds 50
     }
-    throw 'Save dialog did not open after acknowledgement'
+    throw "Save dialog not ready ($Name): dialog=$dialog title=$(Window-Text $dialog) name=$(Window-Text $edit) status=$(Get-ControlText $main 118)"
 }
 $directory=Join-Path $env:TEMP ('LC-limit-notice-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $directory | Out-Null
@@ -87,18 +92,18 @@ try {
         $extension=if($case.Gif){'gif'}else{'mp4'}
         $saved=Join-Path $folder "capture_1.$extension"
         if(!$case.Auto){
-            $dialog=Wait-SaveDialog $app.Id
+            $dialog=Wait-SaveDialog $app.Id "capture_1.$extension"
             if($case.Cancel){
-                Send-Command $dialog 2
+                Cancel-SaveDialog $dialog $toolbar
                 [void](Wait-Control $toolbar 122)
                 Require (!(Test-Path -LiteralPath $saved)) 'Cancelled save created an output file'
                 Send-Command $toolbar 122
-                $dialog=Wait-SaveDialog $app.Id
+                $dialog=Wait-SaveDialog $app.Id "capture_1.$extension"
             }
             Send-Command $dialog 1
         }
         for($i=0;$i -lt 100 -and !(Test-Path -LiteralPath $saved);$i++){Start-Sleep -Milliseconds 50}
-        Require ((Test-Path -LiteralPath $saved) -and (Get-Item -LiteralPath $saved).Length -gt 100) 'Recording not saved after acknowledgement'
+        Require ((Test-Path -LiteralPath $saved) -and (Get-Item -LiteralPath $saved).Length -gt 100) "Recording not saved after acknowledgement ($format $($case.Reason), $(Get-ControlText $main 118))"
         Send-Command $main 202
         Require ($app.WaitForExit(5000)) 'Recorder did not exit cleanly'
         Write-Output ("$format $($case.Reason) auto=$($case.Auto): PASS")

@@ -61,7 +61,7 @@ try {
                 if($scenario -eq 'result') {
                     Click-Control $toolbar 117
                     $saveDialog=Wait-TestWindow '#32770' $app.Id
-                    Send-Command $saveDialog 2
+                    Cancel-SaveDialog $saveDialog $toolbar
                     [void](Wait-Control $toolbar 122)
                 }
             }

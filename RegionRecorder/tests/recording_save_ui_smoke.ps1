@@ -21,9 +21,12 @@ $env:LIGHTCAPTURE_SETTINGS_PATH=$previous
 $main=[IntPtr]::Zero
 function Require($okay,[string]$message){if(!$okay){throw $message}}
 function Edit-Handle([IntPtr]$dialog){
-    $edit=[CaptureUiNative]::FindChild($dialog,1001,'Edit')
-    Require ($edit -ne [IntPtr]::Zero) 'Filename edit missing'
-    return $edit
+    for ($i=0;$i -lt 80;$i++) {
+        $edit=[CaptureUiNative]::FindChild($dialog,1001,'Edit')
+        if ($edit -ne [IntPtr]::Zero) { return $edit }
+        Start-Sleep -Milliseconds 50
+    }
+    throw 'Filename edit missing'
 }
 function Name-Text([IntPtr]$dialog){
     $text=[Text.StringBuilder]::new(32768)
@@ -59,7 +62,7 @@ try {
     $toolbar=Wait-TestWindow 'LightCaptureRegionToolbar' $app.Id $false
     Record-Clip $false
     $dialog=Wait-TestWindow '#32770' $app.Id;Expect-Name $dialog 'capture_1.gif'
-    Send-Command $dialog 2;[void](Wait-Control $toolbar 122)
+    Cancel-SaveDialog $dialog $toolbar;[void](Wait-Control $toolbar 122)
     Send-Command $toolbar 122
     $dialog=Wait-TestWindow '#32770' $app.Id;Expect-Name $dialog 'capture_1.gif'
     Expect-Name $dialog 'capture_1.gif'
